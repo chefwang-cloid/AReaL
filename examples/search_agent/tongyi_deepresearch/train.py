@@ -92,7 +92,10 @@ class TongyiDeepResearchReactWorkflow(RolloutWorkflow):
         data["qid"] = qid
 
         client = ArealOpenAI(
-            engine=engine, tokenizer=self.tokenizer, chat_template_type="concat"
+            engine=engine,
+            tokenizer=self.tokenizer,
+            chat_template_type="concat",
+            engine_max_tokens=self.max_tokens,
         )
 
         # Collect single trajectory
@@ -103,6 +106,11 @@ class TongyiDeepResearchReactWorkflow(RolloutWorkflow):
         stats_tracker.get(workflow_context.stat_scope()).scalar(**stats)
 
         completion_with_rewards = client.export_interactions(style="concat")
+        if len(completion_with_rewards) == 0:
+            logger.warning(
+                f"QID {data['qid']} No interactions recorded (prompt exceeded engine_max_tokens on first call); skipping."
+            )
+            return {}
         assert len(completion_with_rewards) == 1, len(completion_with_rewards)
         return completion_with_rewards
 
