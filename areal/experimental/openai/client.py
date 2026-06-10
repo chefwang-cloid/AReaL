@@ -733,7 +733,15 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
 
         # Call inference engine
-        response = await self.engine.agenerate(model_request)
+        try:
+            response = await self.engine.agenerate(model_request)
+        except BaseException:
+            # Remove the interaction from cache on failure. Otherwise the
+            # entry stays incomplete (output_message_list=None) forever and
+            # is skipped with a warning during export_interactions.
+            if cache is not None and completion_id in cache:
+                del cache[completion_id]
+            raise
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
 
         # Parse tool calls.
@@ -1090,7 +1098,15 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         # Call inference engine
-        engine_resp = await self.engine.agenerate(model_request)
+        try:
+            engine_resp = await self.engine.agenerate(model_request)
+        except BaseException:
+            # Remove the interaction from cache on failure. Otherwise the
+            # entry stays incomplete (output_message_list=None) forever and
+            # is skipped with a warning during export_interactions.
+            if cache is not None and resp_id in cache:
+                del cache[resp_id]
+            raise
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
 
         # Parse tool calls.

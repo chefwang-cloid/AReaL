@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import json
 import os
@@ -94,10 +95,12 @@ class MultiTurnReactAgent(FnCallAgent):
         return len(prompt_token_ids)
 
     async def call_server(
-        self, client: ArealOpenAI, messages: list[dict], max_attempts: int = 100
+        self, client: ArealOpenAI, messages: list[dict], max_attempts: int = 5
     ) -> str:
         attempts = 0
+        last_exc = None
         while attempts < max_attempts:
+            attempts += 1
             try:
                 completion = await client.chat.completions.create(
                     messages=messages,
@@ -109,12 +112,16 @@ class MultiTurnReactAgent(FnCallAgent):
                 assert message, "Error: LLM response is empty."
                 return completion, message
             except RuntimeError as e:
+                last_exc = e
                 logger.warning(
-                    f"RuntimeError during LLM call_server at attempt {attempts}: {e}"
+                    f"RuntimeError during LLM call_server at attempt {attempts}/{max_attempts}: {e}"
                 )
-                continue
+                # Back off before retrying so a dead/unresponsive engine is not
+                # hammered in a tight loop, and the event loop can make progress.
+                await asyncio.sleep(min(2**attempts, 30))
         raise RuntimeError(
-            f"Failed to get response from LLM after {max_attempts} attempts."
+            f"Failed to get response from LLM after {max_attempts} attempts. "
+            f"Last error: {last_exc!r}"
         )
 
     async def run_agent(
@@ -139,6 +146,7 @@ class MultiTurnReactAgent(FnCallAgent):
         )
         num_llm_calls_available = self.max_llm_calls_per_run
         completions = []
+        content = ""
         round = 0
         while num_llm_calls_available > 0:
             # Check whether time is reached
@@ -156,7 +164,17 @@ class MultiTurnReactAgent(FnCallAgent):
             round += 1
             stats["turns"] += 1
             num_llm_calls_available -= 1
-            completion, message = await self.call_server(client, messages)
+            try:
+                completion, message = await self.call_server(client, messages)
+            except (ValueError, RuntimeError) as e:
+                # ValueError: prompt exceeds engine_max_tokens.
+                # RuntimeError: inference engine unreachable after all retries.
+                # Either way, terminate this trajectory gracefully so its
+                # rollout capacity is freed instead of retrying forever.
+                logger.warning(
+                    f"QID {data['qid']} Round {round}: LLM call failed, stopping early: {e}"
+                )
+                break
             content = message.content
             completions.append(completion)
             messages.append(message)
@@ -207,7 +225,24 @@ class MultiTurnReactAgent(FnCallAgent):
                         "<think>your final thinking</think>\n<answer>your answer</answer>",
                     }
                 )
-                completion, message = await self.call_server(client, messages)
+                try:
+                    completion, message = await self.call_server(client, messages)
+                except (ValueError, RuntimeError) as e:
+                    logger.warning(
+                        f"QID {data['qid']} LLM call failed at finishing call, stopping: {e}"
+                    )
+                    result = {
+                        "question": question,
+                        "answer": answer,
+                        "messages": messages,
+                        "prediction": completions[-1].choices[0].message.content
+                        if completions
+                        else "No answer found.",
+                        "termination": "llm_call_failed_at_finishing",
+                        "completions": completions,
+                        "stats": stats,
+                    }
+                    return result
                 completions.append(completion)
                 content = message.content
                 messages.append(message)
@@ -324,8 +359,14 @@ class MultiTurnReactAgent(FnCallAgent):
     ) -> dict:
         result = await self.run_agent(data, client, save_path=save_path)
         reward = await self.calc_reward_with_llm_judge(result)
-        completions = result["completions"]
-        last_completion = completions[-1]
-        client.set_reward(last_completion.id, reward)
-        stats = result["stats"]
+        completions = result.get("completions", [])
+        if completions:
+            last_completion = completions[-1]
+            client.set_reward(last_completion.id, reward)
+        else:
+            logger.warning(
+                f"QID {data.get('qid', 'unknown')} No completions recorded; "
+                "skipping reward assignment."
+            )
+        stats = result.get("stats", {})
         return stats

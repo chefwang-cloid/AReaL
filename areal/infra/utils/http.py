@@ -15,7 +15,21 @@ logger = logging.getLogger("HTTPUtils")
 
 
 def get_default_connector():
-    return aiohttp.TCPConnector(limit=0, use_dns_cache=False, force_close=True)
+    # force_close=False reuses keepalive connections so the file descriptor
+    # count stays bounded by the number of concurrent requests instead of
+    # growing with the request rate. Closing every socket after each request
+    # (force_close=True) churns FDs quickly enough to race asyncio's transport
+    # bookkeeping ("file descriptor X is used by transport") and accumulates
+    # CLOSE_WAIT sockets on the inference server.
+    # keepalive_timeout is kept short (below typical server-side keepalive,
+    # e.g. uvicorn's 5s default) so idle connections are dropped client-side
+    # first, avoiding writes into connections the server already closed.
+    return aiohttp.TCPConnector(
+        limit=0,
+        use_dns_cache=False,
+        force_close=False,
+        keepalive_timeout=3,
+    )
 
 
 async def arequest_with_retry(
